@@ -15,7 +15,7 @@
 
 ## 使用
 
-直接用浏览器打开 [`写轮眼.html`](./写轮眼.html) 即可，无需服务器、构建步骤或依赖安装（推荐 Chrome / Edge 等 Chromium 浏览器）。
+直接用浏览器打开 [`sharingan.html`](./sharingan.html) 即可，无需服务器、构建步骤或依赖安装（推荐 Chrome / Edge 等 Chromium 浏览器）。
 
 - 移动鼠标／手指：视线跟随
 - 点击或触摸：眨眼、故障脉冲，并让勾玉短暂加速旋转
