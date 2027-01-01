@@ -1,0 +1,1144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>Crimson Mangekyou ASCII Eye [2K/4K] — Interactive</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d", { alpha: false });
+
+  // Wallpaper Engine customizable properties (kept compatible with the original eye)
+  const cfg = {
+    accent: [0.82, 0.18, 0.20], // vivid Uchiha crimson (the reference iris red)
+    asciiDetail: 300,           // ultra-dense full-screen 2K/4K default (~36,000+ symbols!)
+    eyeSize: 1.06,              // large anime close-up framing relative to the monitor
+    mouseSens: 1.0,
+    autoBlink: true,
+    blinkSpeed: 0.55,           // slower, heavier, hypnotic natural blink by default
+    blinkInterval: 8.0,         // seconds between natural blinks
+    audioReactive: true,
+    showCodeBg: false,
+    antiFlicker: false,         // calm smooth mode: minimal glyph ramp, zero jitter, gentler contrast
+  };
+
+  // Rich raw code/ink ramp + silky eye-friendly minimal ramp for Soft / No-Flicker Mode
+  const RAMP_RAW  = " .'`^,:;i!l><~+-_?][}{1)(|/tfjrxnvczXJCLQ0OZmwq*#MW&8%B@$";
+  const RAMP_SOFT = " .·:-=+*#%@";
+  let activeRamp = RAMP_RAW;
+  let activeRampLen = activeRamp.length;
+  const FONT_STACK = 'Consolas, "Courier New", monospace';
+
+  const CODE_BG = [
+    "class MangekyouASCIIEye():",
+    "    def iris(self, u, v, gaze):",
+    "        x, y = (u - 0.5) / R, (v - 0.5) / R",
+    "        petals = wrap120(atan2(y, x) - radians(32.5))",
+    "        blades = 0.28 * tri_symmetry(x, y)",
+    "        rim = smoothstep(0.925, 1.0, hypot(x, y))",
+    "        glint = oval(x + 0.904, y + 0.03, 0.094, 0.102)",
+    "        return ascii_ramp[crimson * luminance]",
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Materials + pre-rendered glyph atlas
+  // ---------------------------------------------------------------------------
+  const MAT_NONE = 0;   // black voids: Mangekyou blades, hub, arcs and outer rim
+  const MAT_GRAY = 1;   // cool silver sclera, chalk highlight
+  const MAT_RED  = 2;   // crimson pupil, red petals, maroon iris shadows
+  const MAT_WHITE = 3;  // cold glint on the left side of the iris
+  const MAT_ROSE = 4;   // muted mauve for the delicate sclera veins
+  const MAT_INK = 5;    // glyph-only charcoal smoke aura on the black field
+  const MAT_LASH = 6;   // smoky eyeliner + lashes (dark charcoal with a faint warm ember under-paint)
+
+  const PAL_GRAY = 16;
+  const PAL_RED  = 20;
+  const PAL_ROSE = 8;
+  const PAL_INK  = 12;
+  const PAL_LASH = 12;
+  const PAL_TOTAL = PAL_GRAY + PAL_RED + PAL_ROSE + PAL_INK + PAL_LASH;
+  const PAL_OFFSET = { gray: 0, red: PAL_GRAY, rose: PAL_GRAY + PAL_RED, ink: PAL_GRAY + PAL_RED + PAL_ROSE, lash: PAL_GRAY + PAL_RED + PAL_ROSE + PAL_INK };
+  const palColors = { gray: [], red: [], rose: [], ink: [], lash: [] };
+
+  // Per-material, 64-step lookup table for the soft colour wash beneath the glyphs.
+  // Layout: [material * 64 + level] * 4 -> r, g, b, a (0..255)
+  const washTable = new Float32Array(7 * 64 * 4);
+
+  const atlasCanvas = document.createElement("canvas");
+  const atlasCtx = atlasCanvas.getContext("2d");
+  let atlasCellW = 6, atlasCellH = 9;
+  // Alpha masks of each glyph, used by the fast per-pixel glyph compositor.
+  let glyphMask = null;
+  let glyphMaskStride = 0;
+  let glyphPalR = null, glyphPalG = null, glyphPalB = null;
+
+  function sampleStops(stops, t) {
+    const x = Math.max(0, Math.min(1, t));
+    for (let i = 1; i < stops.length; i++) {
+      if (x <= stops[i][0]) {
+        const a = stops[i - 1], b = stops[i];
+        const f = (x - a[0]) / Math.max(1e-6, b[0] - a[0]);
+        return [
+          a[1][0] + (b[1][0] - a[1][0]) * f,
+          a[1][1] + (b[1][1] - a[1][1]) * f,
+          a[1][2] + (b[1][2] - a[1][2]) * f,
+        ];
+      }
+    }
+    return stops[stops.length - 1][1].slice();
+  }
+
+  function buildPalettes() {
+    const [ar, ag, ab] = cfg.accent;
+    const R = ar * 255, G = ag * 255, B = ab * 255;
+
+    // Black-field palette: silvery sclera, lacquer crimson iris, mauve veins, charcoal smoke.
+    const stops = {
+      gray: [
+        [0.00, [50, 56, 64]],
+        [0.30, [138, 144, 150]],
+        [0.65, [216, 219, 220]],
+        [1.00, [255, 253, 250]],
+      ],
+      red: [
+        [0.00, [28, 6, 9]],
+        [0.28, [R * 0.38, G * 0.32, B * 0.35]],
+        [0.58, [R * 0.78, G * 0.72, B * 0.74]],
+        [0.84, [R, G, B]],
+        [1.00, [Math.min(255, R * 1.14 + 8), Math.min(255, G * 1.25 + 8), Math.min(255, B * 1.22 + 8)]],
+      ],
+      rose: [
+        [0.00, [104, 76, 82]],
+        [0.50, [166, 132, 138]],
+        [1.00, [224, 198, 200]],
+      ],
+      ink: [
+        [0.00, [8, 7, 7]],
+        [0.35, [28, 25, 24]],
+        [0.70, [62, 55, 52]],
+        [1.00, [108, 96, 90]],
+      ],
+      lash: [
+        [0.00, [14, 11, 11]],
+        [0.35, [48, 38, 34]],
+        [0.70, [88, 74, 68]],
+        [1.00, [150, 130, 118]],
+      ],
+    };
+
+    palColors.gray = [];
+    palColors.red = [];
+    palColors.rose = [];
+    palColors.ink = [];
+    palColors.lash = [];
+    for (const key of ["gray", "red", "rose", "ink", "lash"]) {
+      const n = key === "gray" ? PAL_GRAY : key === "red" ? PAL_RED : key === "rose" ? PAL_ROSE : key === "ink" ? PAL_INK : PAL_LASH;
+      for (let i = 0; i < n; i++) {
+        palColors[key].push(sampleStops(stops[key], i / (n - 1)));
+      }
+    }
+
+    const kinds = [null, "gray", "red", "gray", "rose", "ink", "lash"];
+    const alphaBase = [0, 0.52, 0.50, 0.95, 0.20, 0.00, 0.42];
+    const alphaSlope = [0, 0.37, 0.36, 0.00, 0.32, 0.00, 0.22];
+    for (let m = 0; m < 7; m++) {
+      for (let q = 0; q < 64; q++) {
+        const off = (m * 64 + q) * 4;
+        if (!kinds[m]) {
+          washTable[off] = washTable[off + 1] = washTable[off + 2] = washTable[off + 3] = 0;
+          continue;
+        }
+        const t = m === MAT_WHITE ? 1 : q / 63;
+        const c = sampleStops(stops[kinds[m]], t);
+        // Soft under-paint is used inside the eye and as a thin warm base under the
+        // lashes. The surrounding ASCII smoke is glyph-only on the black field.
+        const alpha = alphaBase[m] + alphaSlope[m] * t;
+        washTable[off] = c[0];
+        washTable[off + 1] = c[1];
+        washTable[off + 2] = c[2];
+        washTable[off + 3] = alpha * 255;
+      }
+    }
+    // White glints always use the brightest gray swatch.
+    for (let q = 0; q < 64; q++) {
+      const off = (MAT_WHITE * 64 + q) * 4;
+      const c = sampleStops(stops.gray, 1);
+      washTable[off] = c[0];
+      washTable[off + 1] = c[1];
+      washTable[off + 2] = c[2];
+      washTable[off + 3] = 0.96 * 255;
+    }
+  }
+
+  function buildGlyphAtlas() {
+    activeRamp = cfg.antiFlicker ? RAMP_SOFT : RAMP_RAW;
+    activeRampLen = activeRamp.length;
+    buildPalettes();
+
+    atlasCellW = Math.max(4, Math.ceil(CELL_W));
+    atlasCellH = Math.max(6, Math.ceil(CELL_H));
+    atlasCanvas.width = activeRampLen * atlasCellW;
+    atlasCanvas.height = PAL_TOTAL * atlasCellH;
+
+    atlasCtx.clearRect(0, 0, atlasCanvas.width, atlasCanvas.height);
+    atlasCtx.font = `${cfg.antiFlicker ? "600" : "800"} ${FONT_SIZE}px ${FONT_STACK}`;
+    atlasCtx.textBaseline = "top";
+    atlasCtx.textAlign = "left";
+
+    const rows = [...palColors.gray, ...palColors.red, ...palColors.rose, ...palColors.ink, ...palColors.lash];
+    glyphPalR = new Uint8Array(PAL_TOTAL);
+    glyphPalG = new Uint8Array(PAL_TOTAL);
+    glyphPalB = new Uint8Array(PAL_TOTAL);
+    for (let p = 0; p < rows.length; p++) {
+      const c = rows[p];
+      glyphPalR[p] = c[0]; glyphPalG[p] = c[1]; glyphPalB[p] = c[2];
+      atlasCtx.fillStyle = `rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})`;
+      const py = p * atlasCellH;
+      for (let i = 1; i < activeRampLen; i++) {
+        atlasCtx.fillText(activeRamp[i], i * atlasCellW, py);
+      }
+    }
+
+    // Extract high-quality anti-aliased coverage masks from the first palette row.
+    glyphMaskStride = atlasCellW * atlasCellH;
+    glyphMask = new Uint8Array(activeRampLen * glyphMaskStride);
+    const alphaRow = atlasCtx.getImageData(0, 0, atlasCanvas.width, atlasCellH).data;
+    for (let i = 1; i < activeRampLen; i++) {
+      for (let y = 0; y < atlasCellH; y++) {
+        for (let x = 0; x < atlasCellW; x++) {
+          glyphMask[i * glyphMaskStride + y * atlasCellW + x] =
+            alphaRow[(y * atlasCanvas.width + i * atlasCellW + x) * 4 + 3];
+        }
+      }
+    }
+  }
+
+  window.wallpaperPropertyListener = {
+    applyUserProperties(props) {
+      let needAtlas = false;
+      let needResize = false;
+      if (props.accentcolor && props.accentcolor.value) {
+        const parts = props.accentcolor.value.split(" ").map(Number);
+        if (parts.length === 3 && !parts.some(Number.isNaN)) {
+          cfg.accent = parts;
+          needAtlas = true;
+        }
+      }
+      if (props.asciidetail) {
+        const val = Math.max(160, Math.min(420, Math.round(Number(props.asciidetail.value) || 300)));
+        if (val !== cfg.asciiDetail) {
+          cfg.asciiDetail = val;
+          needResize = true;
+        }
+      }
+      if (props.eyesize) {
+        const val = Math.max(0.40, Math.min(1.20, Number(props.eyesize.value) || 1.06));
+        if (Math.abs(val - cfg.eyeSize) > 0.001) {
+          cfg.eyeSize = val;
+          needResize = true;
+        }
+      }
+      if (props.mousesensitivity) cfg.mouseSens = Number(props.mousesensitivity.value) || 1.0;
+      if (props.autoblink !== undefined) cfg.autoBlink = Boolean(props.autoblink.value);
+      if (props.blinkspeed) cfg.blinkSpeed = Math.max(0.15, Math.min(2.5, Number(props.blinkspeed.value) || 0.55));
+      if (props.blinkinterval) cfg.blinkInterval = Math.max(1.5, Math.min(25.0, Number(props.blinkinterval.value) || 8.0));
+      if (props.audioreactive !== undefined) cfg.audioReactive = Boolean(props.audioreactive.value);
+      if (props.showcodebg !== undefined) cfg.showCodeBg = Boolean(props.showcodebg.value);
+      if (props.antiflicker !== undefined) {
+        const val = Boolean(props.antiflicker.value);
+        if (val !== cfg.antiFlicker) {
+          cfg.antiFlicker = val;
+          needAtlas = true;
+        }
+      }
+      if (needResize) resize();
+      else if (needAtlas) buildGlyphAtlas();
+    }
+  };
+
+  // Wallpaper Engine Audio Listener (bass transients trigger sharp glitch pulses)
+  let audioBass = 0.0, prevBass = 0.0;
+  if (window.wallpaperRegisterAudioListener) {
+    window.wallpaperRegisterAudioListener((audioArray) => {
+      if (!cfg.audioReactive || !audioArray || audioArray.length < 16) return;
+      let sum = 0;
+      for (let i = 0; i < 10; i++) sum += audioArray[i] + audioArray[i + 64];
+      const bass = Math.min(1.5, sum / 14.0);
+      const jump = bass - prevBass;
+      prevBass = bass;
+      audioBass = bass;
+      if (jump > 0.28 && glitchPulse < 0.35) {
+        glitchPulse = Math.min(1.0, jump * 1.45);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Geometry tables and soft colour-wash buffer
+  // ---------------------------------------------------------------------------
+  let W = 0, H = 0, eyeCols = 300, eyeRows = 120;
+  let CELL_W = 6, CELL_H = 9, FONT_SIZE = 9, offX = 0, offY = 0;
+  let eyeCX = 0, eyeCY = 0, unitPx = 1;
+  let grain, tAx, tAy, tTiltX, tTiltY, tArchU, tArchL, tTexN, tLashU, tLashL, tVein, tSwirl, tStream, tDirX, tDirY;
+  let cellMat, cellLum, cellDen, cellSwirl;
+  let rowShift = new Int16Array(400);
+  let flowStreams = [];
+
+  const washCanvas = document.createElement("canvas");
+  const washCtx = washCanvas.getContext("2d");
+  let washImg = null;
+  const glyphCanvas = document.createElement("canvas");
+  const glyphCtx = glyphCanvas.getContext("2d");
+  let glyphImg = null;
+
+  function hashNoise(x, y, seed) {
+    return 0.5 + 0.5 * (
+      Math.sin(x * 2.3 + y * 3.1 + seed) * 0.45 +
+      Math.cos(x * 5.7 - y * 4.9 + seed * 1.6) * 0.30 +
+      Math.sin(x * 13.1 + y * 11.7 - seed * 2.1) * 0.15 +
+      Math.cos(x * 27.3 - y * 23.9 + seed * 0.7) * 0.10
+    );
+  }
+
+  function smoothstep(e0, e1, x) {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0 + 1e-6)));
+    return t * t * (3 - 2 * t);
+  }
+
+  const DEG = Math.PI / 180;
+  const HALF_EYE = 1.46;      // eye half-width in eye-plane units
+  const IRIS_R = 0.68;        // iris radius in eye-plane units (≈45% of eye half-width)
+  const INV_IRIS = 1 / IRIS_R;
+
+  // Wrap an angle to [-60°, +60°] around one of the three inner petals.
+  function wrapSector(a) {
+    const period = 2 * Math.PI / 3;
+    let x = (a - 32.5 * DEG) % period;
+    if (x > Math.PI / 3) x -= period;
+    if (x < -Math.PI / 3) x += period;
+    return x;
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    W = Math.floor(window.innerWidth * dpr);
+    H = Math.floor(window.innerHeight * dpr);
+    canvas.width = W;
+    canvas.height = H;
+    ctx.imageSmoothingEnabled = false;
+
+    // 100% full-screen seamless ASCII grid (zero vertical black cutoff bars on 16:9 / 21:9!)
+    eyeCols = cfg.asciiDetail;
+    CELL_W = W / eyeCols;
+    CELL_H = CELL_W * 1.46; // crisp monospace terminal aspect
+    eyeRows = Math.max(40, Math.ceil(H / CELL_H));
+    FONT_SIZE = Math.max(6, Math.round(CELL_H * 1.12));
+    offX = 0;
+    offY = 0;
+
+    eyeCX = W * 0.50;
+    eyeCY = H * 0.495;
+    unitPx = Math.min(W * 0.5625, H) * 0.50 * cfg.eyeSize;
+    const invUnit = 1.0 / Math.max(10, unitPx);
+
+    const n = eyeCols * eyeRows;
+    grain = new Float32Array(n);
+    tAx = new Float32Array(n);
+    tAy = new Float32Array(n);
+    tTiltX = new Float32Array(n);
+    tTiltY = new Float32Array(n);
+    tArchU = new Float32Array(n);
+    tArchL = new Float32Array(n);
+    tTexN = new Float32Array(n);
+    tLashU = new Float32Array(n);
+    tLashL = new Float32Array(n);
+    tVein = new Float32Array(n);
+    tSwirl = new Float32Array(n);
+    tStream = new Float32Array(n);
+    tDirX = new Float32Array(n);
+    tDirY = new Float32Array(n);
+    cellMat = new Uint8Array(n);
+    cellLum = new Float32Array(n);
+    cellDen = new Float32Array(n);
+    cellSwirl = new Float32Array(n);
+    rowShift = new Int16Array(eyeRows + 4);
+
+    let s = 6661337;
+    for (let r = 0; r < eyeRows; r++) {
+      const py = offY + (r + 0.5) * CELL_H;
+      const ay = (py - eyeCY) * invUnit;
+      for (let c = 0; c < eyeCols; c++) {
+        const idx = r * eyeCols + c;
+        const px = (c + 0.5) * CELL_W;
+        const ax = (px - eyeCX) * invUnit;
+
+        tAx[idx] = ax;
+        tAy[idx] = ay;
+
+        // A tiny natural head tilt (~3°) gives the anime eye a hand-drawn cadence.
+        const tx = ax * 0.998 + ay * 0.052;
+        const ty = -ax * 0.052 + ay * 0.998;
+        tTiltX[idx] = tx;
+        tTiltY[idx] = ty;
+
+        const abx = Math.abs(tx);
+        if (abx < HALF_EYE) {
+          const u = 1.0 - (tx / HALF_EYE) * (tx / HALF_EYE);
+          // Upper lid is full and round; lower lid is a touch flatter.
+          tArchU[idx] = Math.pow(Math.max(0, u), 0.64);
+          tArchL[idx] = Math.pow(Math.max(0, u), 0.92);
+        } else {
+          tArchU[idx] = 0.0;
+          tArchL[idx] = 0.0;
+        }
+
+        tTexN[idx] =
+          0.68 * hashNoise(ax * 6.6 + 1.7, ay * 7.4 + 0.3, 2.4) +
+          0.32 * hashNoise(ax * 17.3 + 0.2, ay * 16.1 + 1.1, 5.3);
+
+        // Tangled, smoky lash fields (same nibbling sinusoids as the original eye).
+        tLashU[idx] =
+          Math.sin(tx * 23.0 + Math.sin(ty * 15.0) * 2.0) +
+          0.62 * Math.cos(tx * 47.0 - ty * 10.0) +
+          0.30 * Math.sin(tx * 79.0 + ty * 6.0);
+        tLashL[idx] =
+          Math.sin(tx * 20.0 - Math.cos(ty * 13.0) * 1.8) +
+          0.58 * Math.cos(tx * 41.0 + ty * 9.0) +
+          0.22 * Math.sin(tx * 73.0 + ty * 5.0);
+
+        // Delicate branching sclera veins radiating from the two eye corners.
+        const lx = ax + 1.42, ly = ay * 1.08;
+        const rx = ax - 1.42, ry = ay * 1.08;
+        const dl = Math.hypot(lx, ly), dr = Math.hypot(rx, ry);
+        const al = Math.atan2(ly, lx), ar2 = Math.atan2(ry, rx);
+        const vL =
+          Math.pow(Math.abs(Math.sin(al * 9.5 + Math.sin(ay * 8.0 + dl * 2.0) * 1.4 + 0.3)), 20.0) *
+          smoothstep(0.08, 0.35, dl) * smoothstep(1.00, 0.38, dl) * smoothstep(0.25, 0.65, -ax);
+        const vR =
+          Math.pow(Math.abs(Math.sin(ar2 * 9.5 + Math.sin(ay * 7.0 - dr * 2.0) * 1.4 + 1.1)), 20.0) *
+          smoothstep(0.08, 0.35, dr) * smoothstep(1.00, 0.38, dr) * smoothstep(0.25, 0.65, ax);
+        tVein[idx] = Math.max(vL, vR);
+
+        // Static phases for the two character flow fields. Subtracting time in the
+        // frame loop turns these into travelling waves: a clockwise iris vortex and
+        // a downward data-stream over the black field.
+        tSwirl[idx] = Math.atan2(ty, tx) * 3.0 + Math.hypot(tx, ty) * 5.0;
+        tStream[idx] = ay * 5.2 + ax * 1.9 + 0.9 * Math.sin(ax * 2.7 - ay * 1.3);
+        // Clockwise tangent around the eye centre, used for the physical drift of the
+        // swirling sclera / iris glyphs.
+        const er = Math.hypot(tx, ty);
+        if (er > 1e-4) {
+          tDirX[idx] = -ty / er;
+          tDirY[idx] = tx / er;
+        } else {
+          tDirX[idx] = 0;
+          tDirY[idx] = 1;
+        }
+
+        s = (s * 1664525 + 1013904223) >>> 0;
+        grain[idx] = ((s / 4294967296) - 0.5) * 0.14;
+      }
+    }
+
+    washCanvas.width = eyeCols;
+    washCanvas.height = eyeRows;
+    washImg = washCtx.createImageData(eyeCols, eyeRows);
+    glyphCanvas.width = W;
+    glyphCanvas.height = H;
+    glyphImg = glyphCtx.createImageData(W, H);
+
+    // Falling data-streams for the black aura (columns are biased toward the side
+    // margins, where the aura runs tall). They are drawn only over aura cells, so they
+    // slide behind the eye instead of scribbling over the sclera or iris.
+    flowStreams = [];
+    let fs = 918273;
+    const rand = () => {
+      fs = (Math.imul(fs, 1664525) + 1013904223) >>> 0;
+      return fs / 4294967296;
+    };
+    const sideW = Math.max(4, Math.round(eyeCols * 0.17));
+    for (let i = 0; i < 96; i++) {
+      let col;
+      if (i % 3 === 0) {
+        col = Math.floor(rand() * sideW);
+        if (rand() < 0.5) col = eyeCols - 1 - col;
+      } else {
+        col = Math.floor(rand() * eyeCols);
+      }
+      flowStreams.push({
+        col,
+        len: 3 + Math.floor(rand() * 5),
+        speed: 24 + rand() * 62,
+        phase: rand() * (H + eyeRows * CELL_H),
+        jitter: Math.floor(rand() * Math.max(1, CELL_W * 0.42)),
+        seed: Math.floor(rand() * 1000000),
+        lum: 0.55 + rand() * 0.28,
+      });
+    }
+
+    buildGlyphAtlas();
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // ---------------------------------------------------------------------------
+  // Pointer tracking (mouse + touch) — original interaction model
+  // ---------------------------------------------------------------------------
+  let targetMX = 0.0, targetMY = 0.0;
+  let lastMoveTime = performance.now() * 0.001;
+  let clickPulse = 0.0, glitchPulse = 0.0;
+  let blinkT = -1.0, nextBlink = 5.5;
+
+  function updatePointer(clientX, clientY) {
+    targetMX = Math.max(-1, Math.min(1, (clientX / window.innerWidth) * 2 - 1));
+    targetMY = Math.max(-1, Math.min(1, (clientY / window.innerHeight) * 2 - 1));
+    lastMoveTime = performance.now() * 0.001;
+  }
+  window.addEventListener("mousemove", (e) => updatePointer(e.clientX, e.clientY));
+  window.addEventListener("mousedown", () => {
+    blinkT = 0.0;
+    clickPulse = 1.0;
+    glitchPulse = 0.85;
+  });
+  window.addEventListener("touchmove", (e) => {
+    if (e.touches.length > 0) updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: true });
+  window.addEventListener("touchstart", (e) => {
+    if (e.touches.length > 0) updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+    blinkT = 0.0; clickPulse = 1.0; glitchPulse = 0.75;
+  }, { passive: true });
+
+  // Gaze spring physics state
+  let yaw = 0, pitch = 0, vyaw = 0, vpitch = 0, pupilScale = 1.0;
+  let patternSpin = 0.0; // clockwise rotation of the tomoe / blade pattern (radians)
+  let prevTime = performance.now() * 0.001;
+
+  // ---------------------------------------------------------------------------
+  // Frame
+  // ---------------------------------------------------------------------------
+  function frame(nowMs) {
+    const t = nowMs * 0.001;
+    const dt = Math.min(0.05, Math.max(0.001, t - prevTime));
+    prevTime = t;
+
+    // Gentle organic idle gaze if cursor hasn't moved for 6+ seconds
+    let mx = targetMX, my = targetMY;
+    if (t - lastMoveTime > 6.0) {
+      mx = Math.sin(t * 0.48) * 0.50 + Math.cos(t * 0.98) * 0.15;
+      my = Math.cos(t * 0.38) * 0.30;
+    }
+
+    // Customizable slow, organic blink that seals 100% cleanly shut
+    if (cfg.autoBlink && t > nextBlink && blinkT < 0) {
+      blinkT = 0.0;
+      const jitter = (Math.sin(t * 1.9) * 0.5 + 0.5) * (cfg.blinkInterval * 0.45);
+      nextBlink = t + cfg.blinkInterval + jitter;
+    }
+    let manualBlink = 0.0;
+    if (blinkT >= 0) {
+      const blinkDur = 0.25 / Math.max(0.15, cfg.blinkSpeed);
+      blinkT += dt;
+      if (blinkT < blinkDur) {
+        const u = blinkT / blinkDur;
+        // Smooth close (0..0.34), tiny natural hold shut (0.34..0.44), heavier slow open (0.44..1.0)
+        if (u < 0.34) {
+          manualBlink = Math.sin((u / 0.34) * Math.PI * 0.5);
+        } else if (u < 0.44) {
+          manualBlink = 1.0;
+        } else {
+          manualBlink = Math.sin((1.0 - (u - 0.44) / 0.56) * Math.PI * 0.5);
+        }
+      } else {
+        blinkT = -1.0;
+      }
+    }
+
+    clickPulse = Math.max(0, clickPulse - dt * 2.2);
+    glitchPulse = Math.max(0, glitchPulse - dt * 3.5);
+
+    // The tomoe / blade pattern turns slowly clockwise around the red pupil. A click
+    // (or a strong bass transient) gives it a brief hypnotic spin-up, then it settles
+    // back to the calm 0.27 rad/s drift.
+    patternSpin += dt * (0.27 + clickPulse * 0.90 + (cfg.audioReactive ? audioBass * 0.25 : 0.0));
+    if (patternSpin > Math.PI * 2) patternSpin -= Math.PI * 2;
+
+    // Gentle calm micro-motion (zero buzzing jitter in Soft / No-Flicker Mode!)
+    const saccX = cfg.antiFlicker ? 0.0 : (0.005 * Math.sin(t * 2.1) + 0.0025 * Math.cos(t * 4.7));
+    const saccY = cfg.antiFlicker ? 0.0 : (0.004 * Math.cos(t * 1.9) + 0.0020 * Math.sin(t * 4.1));
+    const sens = cfg.mouseSens;
+    const desYaw = Math.max(-0.74, Math.min(0.74, mx * 0.70 * sens + saccX));
+    const desPitch = Math.max(-0.52, Math.min(0.52, my * 0.50 * sens + saccY));
+
+    // Smooth, weighty springs: the realism comes from spherical projection, not speed.
+    const stiff = cfg.antiFlicker ? 36.0 : 64.0;
+    const damp  = cfg.antiFlicker ? 13.0 : 14.0;
+    vyaw += ((desYaw - yaw) * stiff - vyaw * damp) * dt;
+    vpitch += ((desPitch - pitch) * stiff - vpitch * damp) * dt;
+    yaw += vyaw * dt;
+    pitch += vpitch * dt;
+
+    const distC = Math.hypot(mx, my);
+    const proximity = Math.max(0, Math.min(1, 1.0 - distC / 0.85));
+    const threat = Math.min(1.25, proximity * 0.85 + clickPulse * 0.9 + (cfg.audioReactive ? audioBass * 0.4 : 0));
+
+    const desPupil = 1.12 - 0.46 * proximity - 0.25 * clickPulse;
+    pupilScale += (desPupil - pupilScale) * Math.min(1.0, dt * 10.0);
+
+    const baseOpen = 0.86 - 0.12 * clickPulse - 0.05 * proximity;
+    // Closes all the way to 0.0 (no peeking gap during blink!)
+    const lidOpen = Math.max(0.0, Math.min(0.88, baseOpen * (1.0 - manualBlink)));
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, W, H);
+
+    rowShift.fill(0);
+    if (!cfg.antiFlicker && glitchPulse > 0.05) {
+      let seed = ((t * 48) | 0) * 2654435761;
+      const count = (6 + glitchPulse * 18) | 0;
+      for (let k = 0; k < count; k++) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const rr = 2 + (seed % (eyeRows - 4));
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        rowShift[rr] = ((seed % 41) - 20);
+      }
+    }
+
+    // 3D eyeball rotation. Each screen cell is lifted onto a sphere, un-rotated by the
+    // gaze angles, then used to sample the iris. This gives true foreshortening and
+    // an elliptical iris when the eye turns — depth instead of a flat slide.
+    const R_SPHERE = 1.10;
+    const cyaw = Math.cos(yaw), syaw = Math.sin(yaw);
+    const cpitch = Math.cos(pitch), spitch = Math.sin(pitch);
+    const gazeShiftX = R_SPHERE * syaw;
+    const gazeShiftY = R_SPHERE * cyaw * spitch;
+    const gazeLidShift = pitch * 0.30;
+    const cornerY = gazeLidShift * 0.16;
+    // Asymmetric lid-follow: looking down the upper lid rolls far down over the globe;
+    // looking up the lower lid rises to catch it while the upper lid stays framed (this
+    // also keeps the lash line from leaving the top of the full-screen composition).
+    // Fades out as the lids close so every blink meets on one clean crease.
+    const lidFollow = Math.min(1, lidOpen / 0.38);
+    const upperFollow = (pitch > 0 ? pitch * 0.72 : 0.0) * lidFollow;
+    const lowerFollow = (pitch > 0 ? pitch * 0.10 : pitch * 0.85) * lidFollow;
+    const pR = 0.16 * Math.max(0.72, Math.min(1.22, pupilScale));
+
+    // The corneal catch-light stays near the light source while the iris turns beneath
+    // it, so its screen drift is only a fraction of the iris drift (parallax).
+    const glintWX = -0.615 + gazeShiftX * 0.22;
+    const glintWY = -0.025 + gazeShiftY * 0.18;
+
+    const washData = washImg.data;
+
+    // -------------------------------------------------------------------------
+    // Pass 1: classify every ASCII cell (sclera / crimson iris / charcoal smoke / ink)
+    // -------------------------------------------------------------------------
+    for (let r = 0; r < eyeRows; r++) {
+      const rowOff = r * eyeCols;
+      for (let c = 0; c < eyeCols; c++) {
+        const idx = rowOff + c;
+        const ax = tAx[idx], ay = tAy[idx];
+        const tx = tTiltX[idx], ty = tTiltY[idx];
+        const archU = tArchU[idx], archL = tArchL[idx];
+        const absTx = Math.abs(tx);
+
+        // Eyelids follow vertical gaze: the upper lid travels far more than the lower,
+        // so looking up/down rolls the globe under the lids instead of just sliding it.
+        const upperY = cornerY + upperFollow * archU - lidOpen * 0.95 * archU;
+        const lowerY = cornerY + lowerFollow * archL + lidOpen * 0.92 * archL;
+        const insideLids = (lidOpen > 0.012) && (ty > upperY) && (ty < lowerY) && (absTx < HALF_EYE);
+
+        let mat = MAT_NONE;
+        let lum = 0;
+        let den = 0;
+
+        if (insideLids) {
+          const lidSh =
+            smoothstep(0.0, 0.14, ty - upperY) *
+            smoothstep(0.0, 0.09, lowerY - ty);
+
+          const vx = tx / R_SPHERE, vy = ty / R_SPHERE;
+          const vz = Math.sqrt(Math.max(0, 1 - vx * vx - vy * vy));
+          // Undo pitch, then yaw, to find which part of the un-rotated eyeball is seen
+          // at this screen position. Points beyond the visible sphere use the equator.
+          const eyY = vy * cpitch - vz * spitch;
+          const eyZ = vy * spitch + vz * cpitch;
+          const eyX = vx * cyaw - eyZ * syaw;
+          const ix = eyX * R_SPHERE * INV_IRIS;
+          const iy = eyY * R_SPHERE * INV_IRIS;
+          const rr = Math.hypot(ix, iy);
+          const ang = Math.atan2(iy, ix);
+          // The pattern itself turns clockwise beneath the fixed corneal glint.
+          const patAng = ang - patternSpin;
+          // Diffuse light fixed in view space (upper-left/front) + a broad wet sheen.
+          const diff = Math.max(0, -0.42 * vx - 0.52 * vy + 0.74 * vz);
+          const sheen = Math.exp(
+            -Math.pow((tx + 0.30) / 0.38, 2) -
+            Math.pow((ty + 0.26) / 0.27, 2)
+          );
+
+          if (rr <= 1.0) {
+            // ---- Mangekyou iris -------------------------------------------------
+            let iMat = MAT_NONE;
+            let iLum = 0;
+
+            if (rr >= 0.925) {
+              // Thick black outer iris ring
+            } else if (rr > 0.868) {
+              // Ember floor narrowing between the blade roots and the outer ring
+              const s = (rr - 0.868) / (0.925 - 0.868);
+              const left = (-34 + 44 * Math.pow(s, 0.60)) * DEG;
+              const right = (52 - 20 * Math.pow(s, 0.60)) * DEG;
+              const a = wrapSector(patAng);
+              if (a > left && a < right) {
+                iMat = MAT_RED;
+                iLum = (0.33 + 0.10 * (1 - s)) * (0.78 + 0.22 * smoothstep(0.0, 0.25, s));
+              }
+            } else if (rr < pR) {
+              // Central red pupil (not black!), ringed by the black hub
+              iMat = MAT_RED;
+              const edge = smoothstep(pR * 0.80, pR * 0.985, rr);
+              iLum = 0.92 - 0.20 * edge;
+            } else if (rr < 0.255) {
+              // Black hub around the red pupil
+            } else if (rr < 0.568) {
+              // Inner red petal: teardrop widening from the hub to the thin black arc
+              const w = 43 * DEG * Math.pow(Math.max(0, Math.min(1, (rr - 0.255) / (0.568 - 0.255))), 0.54);
+              const a = wrapSector(patAng);
+              if (Math.abs(a) < w) {
+                const rootF = smoothstep(0.255, 0.40, rr);
+                const edge = Math.min(1.0, Math.abs(a) / Math.max(w, 1e-5));
+                const angF = smoothstep(1.0, 0.66, edge);
+                iMat = MAT_RED;
+                iLum = 0.96 * (0.42 + 0.58 * rootF) * (0.50 + 0.50 * angF);
+              }
+            } else if (rr < 0.612) {
+              // Thin concentric black arc separating inner petal and outer crescent
+            } else if (rr < 0.868) {
+              // Outer crimson crescent: sweeps counter-clockwise along the rim
+              const a = wrapSector(patAng);
+              const q = Math.sqrt(Math.max(0, Math.min(1, (rr - 0.615) / 0.22)));
+              const left = (25.5 - 59 * q) * DEG;
+              const right = (42 + 9.5 * smoothstep(0.615, 0.80, rr)) * DEG;
+              if (a > left && a < right) {
+                const u = (a - left) / Math.max(1e-5, right - left);
+                const edge = smoothstep(0.0, 0.14, u) * smoothstep(1.0, 0.86, u);
+                const angF = 0.68 + 0.32 * edge;
+                const fade = 1 - smoothstep(0.73, 0.855, rr);
+                iMat = MAT_RED;
+                iLum = (0.24 + 0.70 * fade) * angF;
+              }
+            }
+
+            if (iMat === MAT_RED) {
+              // Swirl phase follows the moving iris, so the characters themselves seem
+              // to circulate around the pupil while the whole globe turns.
+              cellSwirl[idx] = ang * 3.0 + rr * 5.0;
+
+              // Lacquer crimson lit as a domed, slightly wet surface.
+              let l = iLum * (0.56 + 0.44 * lidSh) * (1.0 - 0.18 * smoothstep(0.80, 0.92, rr));
+              l += (tTexN[idx] - 0.5) * 0.035;
+              l *= 0.88 + 0.16 * diff;
+              l += sheen * 0.10 * (0.45 + 0.55 * l);
+              l = Math.min(0.98, l * (1.0 + 0.06 * threat));
+              mat = MAT_RED;
+              lum = Math.max(0.05, Math.min(0.98, l));
+              den = Math.max(0, Math.min(1, lum + (tTexN[idx] - 0.5) * 0.05 + grain[idx] * 0.10));
+            }
+          } else {
+            // ---- Sclera: cool silver-white, spherically shaded, with faint veins ----
+            let sLum = 0.965
+              - 0.050 * smoothstep(0.25, 1.00, Math.abs(tx))
+              - 0.040 * smoothstep(0.30, 1.00, Math.abs(ty));
+            // Diffuse light on a curved globe + broad wet sheen anchored in view space.
+            sLum *= 0.86 + 0.20 * diff;
+            sLum += sheen * 0.055;
+            // Soft contact shadow cast by the raised iris / cornea onto the sclera.
+            if (rr < 1.11) sLum *= 0.80 + 0.20 * smoothstep(1.0, 1.11, rr);
+            sLum *= 0.56 + 0.44 * lidSh;
+            sLum += (tTexN[idx] - 0.5) * 0.05;
+            sLum = Math.max(0.25, Math.min(0.985, sLum));
+
+            const vein = smoothstep(0.84, 0.97, tVein[idx]);
+            if (vein > 0.35) {
+              mat = MAT_ROSE;
+              lum = 0.46 + 0.14 * vein;
+              den = Math.max(0, Math.min(1, sLum * 0.52 + vein * 0.20));
+            } else {
+              mat = MAT_GRAY;
+              lum = sLum;
+              den = Math.max(0, Math.min(1, sLum + (tTexN[idx] - 0.5) * 0.08 + grain[idx] * 0.12));
+            }
+          }
+
+          // Corneal catch-light: its screen drift is only a fraction of the iris drift,
+          // so the turn reveals real parallax. Looking sideways lets the glint slip over
+          // the limbus onto the sclera while the iris travels on beneath it.
+          {
+            const gx = (tx - glintWX) / 0.067;
+            const gy = (ty - glintWY) / 0.072;
+            const gd2 = gx * gx + gy * gy;
+            if (gd2 < 1.0) {
+              mat = MAT_WHITE;
+              lum = 1.0;
+              den = 1.0;
+            } else if (gd2 < 2.45) {
+              const halo = 1.0 - (gd2 - 1.0) / 1.45;
+              if (mat === MAT_RED) {
+                lum = Math.min(0.99, lum + halo * 0.30);
+                den = Math.min(1.0, den + halo * 0.25);
+              } else if (mat === MAT_GRAY) {
+                // Bright core + a faint smoky ring so the wet glint still reads when
+                // it slips onto the nearly white sclera.
+                lum = Math.max(0.2, Math.min(0.995, lum * (0.88 + 0.07 * halo) + 0.20 * halo * halo));
+                den = Math.max(0, Math.min(1, den + halo * 0.35));
+              }
+            }
+          }
+        } else {
+          // ---- Outside the lids: charcoal lashes + the faint ASCII smoke on black ----
+          let ink = false;
+          let inkLum = 0.30;
+          const distU = upperY - ty;
+          const distL = ty - lowerY;
+
+          if (absTx < 1.50) {
+            if (distU >= 0) {
+              // Heavy, velvety upper eyeliner that thickens toward the outer corners
+              const wing = Math.exp(-Math.pow((absTx - 1.42) / 0.085, 2));
+              const rimU = 0.028 + 0.066 * archU + 0.020 * smoothstep(0.90, 1.36, absTx) + 0.050 * wing;
+              if (absTx < 1.475 && distU < rimU) {
+                ink = true;
+                // darkest at the lash line, melting into warm charcoal at the upper edge
+                inkLum = 0.30 + 0.38 * smoothstep(0.0, rimU * 1.05, distU);
+              } else if (absTx < 1.44 && archU > 0.03) {
+                const maxFlick = 0.010 + 0.036 * archU;
+                const d = distU - rimU;
+                // Just a short, broken fringe of flicks above the velvety liner
+                const thr = 0.58 + 2.40 * (d / Math.max(0.015, maxFlick));
+                if (d < maxFlick && tLashU[idx] > thr) { ink = true; inkLum = 0.68; }
+              }
+            } else if (distL >= 0) {
+              // Thin lower lid line
+              if (absTx < 1.46 && distL < 0.007 + 0.013 * archL) {
+                ink = true; inkLum = 0.66;
+              } else if (absTx > 0.22 && absTx < 1.42 && archL > 0.03) {
+                // Sparse, delicate lower lashes
+                const lashH = 0.012 + 0.056 * archL;
+                const d = distL - (0.007 + 0.013 * archL);
+                const thr = 0.74 + 1.95 * (d / Math.max(0.02, lashH));
+                if (d < lashH && tLashL[idx] > thr) { ink = true; inkLum = 0.60; }
+              }
+            }
+          }
+
+          if (ink) {
+            // Smoky eyeshadow / eyeliner: dense charcoal glyphs over a thin ember under-paint.
+            mat = MAT_LASH;
+            lum = inkLum;
+            den = 0.90;
+          } else {
+            // Full-screen ASCII smoke: a dim charcoal character veil hugging the lids
+            // and corners, thinning into pure black toward the edges of the monitor.
+            const tex = tTexN[idx];
+            const edgeFade = 1.0 - 0.58 * smoothstep(0.85, 1.80, Math.hypot(ax * 0.72, ay * 0.82));
+            let a = (0.24 + 0.08 * (tex - 0.5)) * edgeFade;
+
+            if (distU > 0) {
+              const haloW = 0.11 + 0.25 * archU;
+              const halo = Math.exp(-Math.pow((distU - 0.06 - 0.13 * archU) / haloW, 2));
+              a += 0.52 * halo * (0.55 + 0.45 * archU);
+            } else if (distL > 0) {
+              const haloW = 0.07 + 0.17 * archL;
+              const halo = Math.exp(-Math.pow((distL - 0.04 - 0.09 * archL) / haloW, 2));
+              a += 0.26 * halo * (0.50 + 0.50 * archL);
+            }
+
+            const corner =
+              Math.exp(-Math.pow((absTx - 1.44) / 0.26, 2)) *
+              Math.exp(-Math.pow((ty - cornerY - gazeLidShift * 0.20) / 0.36, 2));
+            a += 0.34 * corner;
+            a += 0.12 * smoothstep(1.25, 1.72, ax) * smoothstep(-0.30, 0.70, ay);
+            a = Math.max(0.02, Math.min(1.0, a));
+
+            mat = MAT_INK;
+            lum = 0.18 + 0.58 * a;
+            den = Math.max(0, Math.min(1, 0.22 + 0.70 * a + 0.06 * (tex - 0.5) + grain[idx] * 0.10));
+          }
+        }
+
+        cellMat[idx] = mat;
+        cellLum[idx] = lum;
+        cellDen[idx] = den;
+
+        const woff = idx * 4;
+        if (mat === MAT_NONE) {
+          washData[woff] = washData[woff + 1] = washData[woff + 2] = washData[woff + 3] = 0;
+        } else {
+          const q = Math.max(0, Math.min(63, (lum * 63 + 0.5) | 0));
+          const wo = (mat * 64 + q) * 4;
+          washData[woff] = washTable[wo];
+          washData[woff + 1] = washTable[wo + 1];
+          washData[woff + 2] = washTable[wo + 2];
+          washData[woff + 3] = washTable[wo + 3];
+        }
+      }
+    }
+
+    // Soft colour wash under the glyphs (bilinear, one pixel per ASCII cell)
+    washCtx.putImageData(washImg, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(
+      washCanvas, 0, 0, eyeCols, eyeRows,
+      offX, offY, eyeCols * CELL_W, eyeRows * CELL_H
+    );
+    ctx.restore();
+    ctx.imageSmoothingEnabled = false;
+
+    // Optional ghost code overlay (over the soft wash, under the crisp glyph layer)
+    if (cfg.showCodeBg) {
+      ctx.font = `${Math.max(12, Math.round(H * 0.013))}px Consolas, monospace`;
+      ctx.fillStyle = "rgba(130, 118, 110, 0.30)";
+      const lh = Math.round(H * 0.023);
+      for (let y = lh; y < H; y += lh) {
+        const line = CODE_BG[((y / lh) | 0) % CODE_BG.length];
+        ctx.fillText(line, Math.round(W * 0.028), y);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 2: rasterise crisp ASCII glyphs into a transparent full-screen layer.
+    // Blending glyph coverage masks in JS avoids ~35,000 per-frame drawImage calls.
+    // -------------------------------------------------------------------------
+    const cw = atlasCellW, ch = atlasCellH;
+    const glyphData = glyphImg.data;
+    const mask = glyphMask;
+    const maskStride = glyphMaskStride;
+    const palR = glyphPalR, palG = glyphPalG, palB = glyphPalB;
+    const W4 = W * 4;
+    const driftScale = Math.max(0.8, Math.min(1.8, CELL_W / 5.5));
+    glyphData.fill(0);
+
+    for (let r = 0; r < eyeRows; r++) {
+      const py = (offY + r * CELL_H) | 0;
+      if (py >= H) break;
+      const shC = rowShift[r];
+      const rowOff = r * eyeCols;
+      const rowBoost = (glitchPulse > 0.05 && shC !== 0 && (r % 3 === 0)) ? glitchPulse * 0.45 : 0.0;
+
+      for (let c = 0; c < eyeCols; c++) {
+        const sc = shC === 0 ? c : (c - shC + eyeCols) % eyeCols;
+        const idx = rowOff + sc;
+        const mat = cellMat[idx];
+        if (mat === MAT_NONE) continue;
+
+        let lum = cellLum[idx];
+        let den = cellDen[idx];
+        if (rowBoost > 0) {
+          den = Math.min(1.0, den + rowBoost);
+          lum = Math.min(1.0, lum + rowBoost * 0.5);
+        }
+
+        // ---- Living-character flow ------------------------------------------------
+        // Inside the eye characters sway around a clockwise vortex; lashes and the aura
+        // cascade downward. A travelling wave changes glyph identity + density, while
+        // each glyph physically slips along the current and fades at the wrap, so the
+        // ASCII genuinely streams instead of merely flickering in place.
+        let charAmp = 0, denAmp = 0, lumAmp = 0, slideAmp = 0;
+        let wave = 0, waveChar = 0, phase = 0, tm = 0;
+        let slideX = 0, slideY = 0, fade = 1;
+        if (mat === MAT_RED) {
+          charAmp = 7.5; denAmp = 0.170; lumAmp = 0.055; slideAmp = 3.0;
+        } else if (mat === MAT_GRAY) {
+          charAmp = 5.2; denAmp = 0.120; lumAmp = 0.040; slideAmp = 2.8;
+        } else if (mat === MAT_INK) {
+          charAmp = 5.2; denAmp = 0.170; lumAmp = 0.055; slideAmp = 5.5;
+        } else if (mat === MAT_LASH) {
+          charAmp = 2.2; denAmp = 0.080; lumAmp = 0.035; slideAmp = 2.8;
+        } else if (mat === MAT_ROSE) {
+          charAmp = 2.0; denAmp = 0.080; lumAmp = 0.030; slideAmp = 1.8;
+        }
+
+        if (charAmp > 0 || denAmp > 0) {
+          const swirl = (mat === MAT_RED || mat === MAT_GRAY || mat === MAT_ROSE);
+          phase = mat === MAT_RED ? cellSwirl[idx] : (swirl ? tSwirl[idx] : tStream[idx]);
+          // Calmer character current: about 30% slower waves and a slower slipstream.
+          tm = swirl ? t * 2.3 : t * 1.85;
+          wave =
+            Math.sin(phase - tm) * 0.72 +
+            Math.sin(phase * 1.9 + tm * 0.55 + 1.7) * 0.28;
+          waveChar = Math.sin(phase * 1.45 - tm * 0.78 + 0.9);
+
+          let dirX, dirY;
+          if (swirl) {
+            dirX = tDirX[idx]; dirY = tDirY[idx];
+          } else {
+            // falling code: mostly downward with a slight rightward drift
+            dirX = 0.22; dirY = 0.975;
+          }
+          const slip = phase * 0.55 + tm * 0.82;
+          const f = slip - Math.floor(slip);
+          const travel = (f - 0.5) * 2 * slideAmp * driftScale;
+          slideX = dirX * travel;
+          slideY = dirY * travel;
+          fade = 0.10 + 0.90 * Math.sin(f * Math.PI);
+        }
+
+        const denFlow = Math.max(0, Math.min(1, den + wave * denAmp * (0.35 + 0.65 * den)));
+        const lumFlow = Math.max(0.02, Math.min(1, lum + wave * lumAmp));
+
+        let chIdx = Math.min(activeRampLen - 1, (denFlow * (activeRampLen - 1)) | 0);
+        chIdx += Math.round(charAmp * (0.62 * wave + 0.38 * waveChar));
+        if (chIdx <= 0) {
+          if (denFlow < 0.07) continue;
+          chIdx = 1;
+        } else if (chIdx >= activeRampLen) {
+          chIdx = activeRampLen - 1;
+        }
+
+        let base = PAL_OFFSET.gray, count = PAL_GRAY;
+        if (mat === MAT_RED) { base = PAL_OFFSET.red; count = PAL_RED; }
+        else if (mat === MAT_ROSE) { base = PAL_OFFSET.rose; count = PAL_ROSE; }
+        else if (mat === MAT_INK) { base = PAL_OFFSET.ink; count = PAL_INK; }
+        else if (mat === MAT_LASH) { base = PAL_OFFSET.lash; count = PAL_LASH; }
+
+        const row = Math.max(0, Math.min(count - 1, Math.round(lumFlow * (count - 1))));
+        const palIdx = base + row;
+
+        const pr = palR[palIdx], pg = palG[palIdx], pb = palB[palIdx];
+
+        let x0 = (offX + c * CELL_W) | 0;
+        let y0 = py;
+        x0 += Math.round(slideX);
+        y0 += Math.round(slideY);
+        x0 = Math.max(0, Math.min(Math.max(0, W - cw), x0));
+        y0 = Math.max(0, Math.min(Math.max(0, H - ch), y0));
+        const gxLimit = Math.min(cw, W - x0);
+        const gyLimit = Math.min(ch, H - y0);
+        const maskOff = chIdx * maskStride;
+        let di = (y0 * W + x0) * 4;
+        const fadeQ = fade >= 0.999 ? 255 : (fade * 255) | 0;
+
+        for (let gy = 0; gy < gyLimit; gy++) {
+          let mi = maskOff + gy * cw;
+          let p = di;
+          for (let gx = 0; gx < gxLimit; gx++, p += 4, mi++) {
+            const a = mask[mi];
+            if (a) {
+              const aa = fadeQ === 255 ? a : (a * fadeQ) >> 8;
+              if (aa > glyphData[p + 3]) {
+                glyphData[p] = pr;
+                glyphData[p + 1] = pg;
+                glyphData[p + 2] = pb;
+                glyphData[p + 3] = aa;
+              }
+            }
+          }
+          di += W4;
+        }
+      }
+    }
+
+    // ---- Falling ASCII data-streams (aura only) ---------------------------------
+    // These are real moving glyphs, not cell-bound cycling: each stream descends and
+    // fades in/out at the screen edge. Crossing the eye simply hides it behind the eye.
+    if (flowStreams.length) {
+      const cLo = Math.floor(activeRampLen * 0.36);
+      const cHi = Math.max(cLo, Math.floor(activeRampLen * 0.82));
+      const cSpan = cHi - cLo + 1;
+      const streamAlpha = cfg.antiFlicker ? 0.70 : 1.0;
+      const spacing = CELL_H * 1.12;
+      const cycle = H + spacing * 2.2;
+
+      for (let s = 0; s < flowStreams.length; s++) {
+        const st = flowStreams[s];
+        const col = st.col;
+        for (let k = 0; k < st.len; k++) {
+          const gy = ((st.phase + t * st.speed + k * spacing) % cycle) - spacing;
+          if (gy < 0 || gy + ch > H) continue;
+          const rowIdx = (gy / CELL_H) | 0;
+          if (rowIdx < 0 || rowIdx >= eyeRows) continue;
+          const cellIdx = rowIdx * eyeCols + col;
+          const mA = cellMat[cellIdx];
+          // Aura cells stream at full strength; the black blades / rim / hub let faint
+          // code pass through them so the dark parts of the eye also feel alive.
+          if (mA !== MAT_INK && mA !== MAT_NONE) continue;
+          const mB = rowIdx + 1 < eyeRows ? cellMat[cellIdx + eyeCols] : mA;
+          if (mB !== MAT_INK && mB !== MAT_NONE) continue;
+          const voidK = (mA === MAT_NONE || mB === MAT_NONE) ? 0.55 : 1.0;
+
+          const x0 = (offX + col * CELL_W + st.jitter) | 0;
+          if (x0 >= W) continue;
+          const y0 = gy | 0;
+          const gxLimit = Math.min(cw, W - x0);
+          const gyLimit = Math.min(ch, H - y0);
+          const edgeFade = Math.max(0, Math.min(1, Math.min(gy, H - gy - ch) / 46));
+          if (edgeFade <= 0) continue;
+
+          // Head glyphs are brighter; trailing glyphs dissolve into the smoke.
+          const tail = k === 0 ? 1.0 : Math.max(0.32, 0.72 - k * 0.075);
+          const fadeQ = Math.min(255, (edgeFade * tail * voidK * streamAlpha * 255) | 0);
+          if (fadeQ <= 0) continue;
+
+          // Characters keep changing while falling, so the stream reads as living code.
+          const step = Math.floor(t * 1.0 + k * 0.73 + st.seed * 0.001);
+          const h = (Math.imul(st.seed + k * 131, 2654435761) + Math.imul(step, 40503)) >>> 0;
+          const chIdx = cLo + (h % cSpan);
+          const lumS = st.lum * (0.82 + 0.18 * tail);
+          const rowS = Math.max(0, Math.min(PAL_INK - 1, Math.round(lumS * (PAL_INK - 1))));
+          const palIdx = PAL_OFFSET.ink + rowS;
+          const pr = palR[palIdx], pg = palG[palIdx], pb = palB[palIdx];
+          const maskOff = chIdx * maskStride;
+          let di = (y0 * W + x0) * 4;
+
+          for (let y = 0; y < gyLimit; y++) {
+            let mi = maskOff + y * cw;
+            let p = di;
+            for (let x = 0; x < gxLimit; x++, p += 4, mi++) {
+              const a = mask[mi];
+              if (a) {
+                const aa = (a * fadeQ) >> 8;
+                if (aa > 0) {
+                  glyphData[p] = pr;
+                  glyphData[p + 1] = pg;
+                  glyphData[p + 2] = pb;
+                  glyphData[p + 3] = aa;
+                }
+              }
+            }
+            di += W4;
+          }
+        }
+      }
+    }
+
+    glyphCtx.putImageData(glyphImg, 0, 0);
+    ctx.drawImage(glyphCanvas, 0, 0);
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
